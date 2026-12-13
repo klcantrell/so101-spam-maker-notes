@@ -1,0 +1,31 @@
+diff --git a/gr00t/policy/server_client.py b/gr00t/policy/server_client.py
+index b4ba466..92778bf 100644
+--- a/gr00t/policy/server_client.py
++++ b/gr00t/policy/server_client.py
+@@ -2,6 +2,7 @@ from dataclasses import dataclass
+ import io
+ from typing import Any, Callable
+ 
++import cv2
+ import msgpack
+ import numpy as np
+ import zmq
+@@ -29,6 +30,18 @@ class MsgSerializer:
+             return ModalityConfig(**obj["as_json"])
+         if "__ndarray_class__" in obj:
+             return np.load(io.BytesIO(obj["as_npy"]), allow_pickle=False)
++        if "__jpeg_frames__" in obj:
++            # JPEG-compressed camera frames from the robot client.
++            # frames holds B*T JPEGs of RGB images, row-major over (B, T).
++            b, t = obj["shape"]
++            imgs = [
++                cv2.cvtColor(
++                    cv2.imdecode(np.frombuffer(f, np.uint8), cv2.IMREAD_COLOR),
++                    cv2.COLOR_BGR2RGB,  # imdecode returns BGR; the model expects RGB
++                )
++                for f in obj["frames"]
++            ]
++            return np.stack(imgs).reshape(b, t, *imgs[0].shape)
+         return obj
+ 
+     @staticmethod

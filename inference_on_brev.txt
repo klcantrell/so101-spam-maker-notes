@@ -24,7 +24,7 @@ export EMBODIMENT_TAG="NEW_EMBODIMENT"
 uv run python gr00t/eval/run_gr00t_server.py \
   --embodiment-tag "${EMBODIMENT_TAG}" \
   --modality_config_path examples/SO100/so100_config.py \
-  --model-path ~/model_checkpoints/checkpoint-20000 \
+  --model-path /mnt/alletra/klcantrell/models/musubi-robot/grootn16-finetune-so101_spam_musubi_slide_then_pickplace_left_task/checkpoint-20000 \
   --device cuda:0 \
   --host 0.0.0.0 \
   --port 5555
@@ -35,7 +35,7 @@ python gr00t_client/eval_so101.py \
   --robot.type=so101_follower \
   --robot.port=/dev/tty.usbmodem5A7A0585801 \
   --robot.id=partabot_so101_follower_1 \
-  --robot.cameras="{ overhead: {type: opencv, index_or_path: 2, width: 640, height: 360, fps: 30, rotation: ROTATE_180}, base: {type: opencv, index_or_path: 1, width: 640, height: 360, fps: 30}, wrist: {type: opencv, index_or_path: 0, width: 640, height: 360, fps: 30, rotation: ROTATE_180} }" \
+  --robot.cameras="{ overhead: {type: opencv, index_or_path: 1, width: 640, height: 360, fps: 30, rotation: ROTATE_180}, base: {type: opencv, index_or_path: 2, width: 640, height: 360, fps: 30}, wrist: {type: opencv, index_or_path: 0, width: 640, height: 360, fps: 30, rotation: ROTATE_180} }" \
   --policy_host=localhost \
   --policy_port=5555 \
   --lang_instruction="pick and place spam"

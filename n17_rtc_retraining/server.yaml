@@ -1,0 +1,60 @@
+# LeRobot remote policy server config for the GR00T N1.7 spam musubi policy.
+# Used by step 5 of README.md. Adapted from lerobot v0.7.0 examples/remote_inference/server.yaml.
+#
+# Start (on the Brev instance, from the lerobot checkout):
+#   uv run --no-sync lerobot-policy-server --config_path=/path/to/server.yaml
+# RTC is turned on with CLI overrides (README.md step 6), so this file stays a plain-chunk baseline.
+
+deployment: spam-musubi
+model:
+  # Hub repo pushed by lerobot-train (--policy.repo_id), or an absolute local path to
+  # .../checkpoints/<step>/pretrained_model
+  repo_or_path: klcantrell/groot17-so101_spam_musubi_left_tasks_v1
+  revision: null  # pin to a commit hash once a checkpoint works on the robot
+  device: cuda
+  trust_remote_code: false
+execution:
+  supported_modes: [chunk]
+  action_fps: 30.0
+  action_deadline_s: 5.0
+  idle_timeout_s: 10.0
+  warmup_calls: 2
+language:
+  enabled: false
+  deadline_s: 60.0
+zenoh:
+  mode: peer
+  # Loopback only. The Mac reaches it through `brev port-forward <instance> -p 7447:7447`.
+  listen_endpoints: [tcp/127.0.0.1:7447]
+# Joint degrees + 0-100 gripper. Matches how the datasets were recorded
+# (lerobot 0.5.1 so101_follower default use_degrees=True; dataset ranges exceed ±100).
+semantics: so101-degrees-gripper-percent-v1
+robot_type: so101_follower
+features:
+  - name: observation.state
+    shape: [6]
+    dtype: float32
+    names: [shoulder_pan.pos, shoulder_lift.pos, elbow_flex.pos, wrist_flex.pos, wrist_roll.pos, gripper.pos]
+    semantics: so101-degrees-gripper-percent-v1
+  # Shapes must match the downscaled training videos (640x360) and the client camera settings.
+  - name: observation.images.overhead
+    shape: [360, 640, 3]
+    dtype: uint8
+    kind: rgb
+    semantics: rgb-overhead-rotated-v1
+  - name: observation.images.base
+    shape: [360, 640, 3]
+    dtype: uint8
+    kind: rgb
+    semantics: rgb-base-v1
+  - name: observation.images.wrist
+    shape: [360, 640, 3]
+    dtype: uint8
+    kind: rgb
+    semantics: rgb-wrist-rotated-v1
+action_feature:
+  name: action
+  shape: [6]
+  dtype: float32
+  names: [shoulder_pan.pos, shoulder_lift.pos, elbow_flex.pos, wrist_flex.pos, wrist_roll.pos, gripper.pos]
+  semantics: so101-degrees-gripper-percent-v1

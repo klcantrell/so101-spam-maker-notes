@@ -1,11 +1,11 @@
-export HF_DATASET_REPO_ID="klcantrell/so101_spam_musubi_pick_and_place_spam_left_task_v2"
+export HF_DATASET_REPO_ID="klcantrell/so101_spam_musubi_slide_spam_for_pick_up_left_task_v1"
 export HF_USER_NAME="klcantrell"
-export HF_MODEL_REPO="grootn16-finetune-so101_spam_musubi_pick_and_place_spam_left_task-v2"
+export HF_MODEL_REPO="grootn16-finetune-so101_spam_musubi_slide_then_pickplace_left_task"
 
 # keep the converted dataset on the local NVMe (/ephemeral) rather than the home disk, which may be network storage
 # /ephemeral doesn't survive a new or restarted instance, so rerun the conversion each time
 # check what backs each disk with: df -h ~ /ephemeral
-export CONVERSION_ROOT="/ephemeral/lerobot_v3_to_v2_converted_data"
+export CONVERSION_ROOT="/mnt/alletra/klcantrell/datasets/musubi-robot/lerobot_v3_to_v2_converted_data"
 export DATASET_DIR="${CONVERSION_ROOT}/${HF_DATASET_REPO_ID}"
 
 cd Isaac-GR00T
@@ -51,8 +51,8 @@ source "/home/ubuntu/Isaac-GR00T/.venv/bin/activate"
 export NUM_GPUS=1
 export CUDA_VISIBLE_DEVICES=0
 export EMBODIMENT_TAG="NEW_EMBODIMENT"
-export RUN_NAME="so101_spam_musubi_pick_and_place_spam_left_task"
-export OUTPUT_DIR="/ephemeral/${RUN_NAME}"
+export RUN_NAME="so101_spam_musubi_slide_then_pickplace_task"
+export OUTPUT_DIR="/mnt/alletra/klcantrell/models/musubi-robot/${RUN_NAME}"
 
 # initial training script
 
@@ -83,12 +83,12 @@ hf upload "${HF_MODEL_REPO}" "${OUTPUT_DIR}" . --repo-type model
 
 # resume training
 
-hf download "${HF_USER_NAME}/${HF_MODEL_REPO}" --local-dir /ephemeral/recovered_checkpoints
+hf download "${HF_USER_NAME}/grootn16-finetune-so101_spam_musubi_pick_and_place_spam_left_task-v2" --include "checkpoint-20000/*" --local-dir /mnt/alletra/klcantrell/models/musubi-robot/recovered_checkpoints
 mkdir -p $OUTPUT_DIR
 cp -r /ephemeral/recovered_checkpoints/checkpoint-15000 $OUTPUT_DIR
 
 python gr00t/experiment/launch_finetune.py \
-    --base_model_path /ephemeral/recovered_checkpoints/checkpoint-15000 \
+    --base_model_path //mnt/alletra/klcantrell/models/musubi-robot/recovered_checkpoints/checkpoint-20000 \
     --dataset_path "${DATASET_DIR}" \
     --modality_config_path examples/SO100/so100_config.py \
     --embodiment_tag "${EMBODIMENT_TAG}" \
@@ -100,6 +100,7 @@ python gr00t/experiment/launch_finetune.py \
     --warmup_ratio 0.05 \
     --weight_decay 1e-5 \
     --learning_rate 1e-4 \
-    --global_batch_size 64 \
+    --global_batch_size 32 \
+    --gradient_accumulation_steps 2 \
     --color_jitter_params brightness 0.3 contrast 0.4 saturation 0.5 hue 0.08 \
     --dataloader_num_workers 6

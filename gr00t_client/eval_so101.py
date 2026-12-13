@@ -11,20 +11,29 @@ Major responsibilities:
     • Decode multi-step (temporal) model actions back into robot motor commands
     • Stream actions to the real robot in real time
 
-This file is meant to be a simple, readable reference
-for real-world policy debugging and demos.
+Two speedups over the reference client:
+    • Camera frames are JPEG-encoded before sending (--jpeg_quality). This needs
+      the matching decode on the server (see the "__jpeg_frames__" format below).
+      Use --jpeg_quality=0 to send raw arrays to an unmodified server.
+    • Action chunks are fetched in a background thread while the current chunk
+      plays (--async_inference). When a new chunk arrives, playback jumps to the
+      action matching "now", skipping the actions that would have run while the
+      request was in flight.
 """
 
 # =============================================================================
 # Imports
 # =============================================================================
 
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 import logging
+import math
 from pprint import pformat
 import time
 from typing import Any, Dict, List
 
+import cv2
 import draccus
 from gr00t.policy.server_client import PolicyClient
 
@@ -57,6 +66,35 @@ def recursive_add_extra_dim(obs: Dict) -> Dict:
     return obs
 
 
+def encode_jpeg_frames(frames: np.ndarray, quality: int) -> Dict[str, Any]:
+    """
+    Encode a (B, T, H, W, 3) uint8 RGB array as JPEGs.
+
+    Wire format (msgpack map), decoded by the server back to the same array:
+        {
+            "__jpeg_frames__": True,
+            "shape": [B, T],
+            "color": "rgb",
+            "frames": [<jpeg bytes>, ...],   # B*T entries, row-major over (B, T)
+        }
+    """
+    if frames.dtype != np.uint8 or frames.ndim != 5 or frames.shape[-1] != 3:
+        raise ValueError(f"Expected (B, T, H, W, 3) uint8 frames, got {frames.shape} {frames.dtype}")
+    b, t = frames.shape[:2]
+    encoded = []
+    for img in frames.reshape(-1, *frames.shape[2:]):
+        # LeRobot cameras return RGB; OpenCV encodes from BGR.
+        ok, buf = cv2.imencode(
+            ".jpg",
+            cv2.cvtColor(img, cv2.COLOR_RGB2BGR),
+            [cv2.IMWRITE_JPEG_QUALITY, quality],
+        )
+        if not ok:
+            raise RuntimeError("JPEG encoding failed")
+        encoded.append(buf.tobytes())
+    return {"__jpeg_frames__": True, "shape": [b, t], "color": "rgb", "frames": encoded}
+
+
 class So100Adapter:
     """
     Adapter between:
@@ -72,8 +110,9 @@ class So100Adapter:
         • Decoding model action chunks into real robot actions
     """
 
-    def __init__(self, policy_client: PolicyClient):
+    def __init__(self, policy_client: PolicyClient, jpeg_quality: int = 0):
         self.policy = policy_client
+        self.jpeg_quality = jpeg_quality
 
         # SO100 joint ordering used for BOTH training + robot execution
         self.robot_state_keys = [
@@ -112,6 +151,12 @@ class So100Adapter:
         # (4) Add (B=1, T=1) dims
         model_obs = recursive_add_extra_dim(model_obs)
         model_obs = recursive_add_extra_dim(model_obs)
+
+        # (5) Optionally compress camera frames for the network
+        if self.jpeg_quality > 0:
+            model_obs["video"] = {
+                k: encode_jpeg_frames(v, self.jpeg_quality) for k, v in model_obs["video"].items()
+            }
         return model_obs
 
     # -------------------------------------------------------------------------
@@ -164,14 +209,154 @@ class EvalConfig:
     robot: RobotConfig
     policy_host: str = "localhost"
     policy_port: int = 5555
+    # Sync mode: actions played from each chunk before requesting the next.
+    # Async mode: target number of actions played from each chunk before the
+    # next chunk takes over (it can run longer if the server is slow).
     action_horizon: int = 8
     lang_instruction: str = "Grab markers and place into pen holder."
     play_sounds: bool = False
     timeout: int = 60
+    fps: int = 30
+    # JPEG quality (1-100) for camera frames. 0 sends raw arrays (works with an
+    # unmodified server, but each request is ~2 MB instead of ~150 KB).
+    jpeg_quality: int = 90
+    # Fetch the next chunk in the background while the current one plays.
+    async_inference: bool = True
+    # Print every action sent to the robot.
+    verbose_actions: bool = False
 
 
 # =============================================================================
-# Main Eval Loop
+# Control loops
+# =============================================================================
+
+
+class RateKeeper:
+    """Sleeps to hold a fixed loop rate without accumulating drift."""
+
+    def __init__(self, fps: int):
+        self.period = 1.0 / fps
+        self.next_tick = time.perf_counter()
+
+    def wait(self):
+        self.next_tick += self.period
+        delay = self.next_tick - time.perf_counter()
+        if delay > 0:
+            time.sleep(delay)
+        else:
+            # Fell behind; don't try to catch up with a burst of actions.
+            self.next_tick = time.perf_counter()
+
+
+def get_observation(robot, cfg: EvalConfig) -> Dict[str, Any]:
+    obs = robot.get_observation()
+    obs["lang"] = cfg.lang_instruction  # insert language
+    return obs
+
+
+def send(robot, action: Dict[str, float], cfg: EvalConfig, label: str):
+    if cfg.verbose_actions:
+        print(f"{label}: {action}")
+    robot.send_action(action)
+
+
+def run_sync(robot, policy: So100Adapter, cfg: EvalConfig):
+    """Original behavior: request, wait, play a fixed number of actions, repeat."""
+    rate = RateKeeper(cfg.fps)
+    while True:
+        obs = get_observation(robot, cfg)
+        t0 = time.perf_counter()
+        actions = policy.get_action(obs)
+        logging.info(f"Inference round trip: {(time.perf_counter() - t0) * 1000:.0f} ms")
+
+        rate.next_tick = time.perf_counter()
+        for i, action in enumerate(actions[: cfg.action_horizon]):
+            send(robot, action, cfg, f"action[{i}]")
+            rate.wait()
+
+
+def run_async(robot, policy: So100Adapter, cfg: EvalConfig):
+    """
+    Play the current chunk at cfg.fps while the next one is fetched in the background.
+
+    Every control step has a global index `step`. A chunk requested with an
+    observation captured at step s is "anchored" at s: its action k is meant for
+    step s + k. When it arrives we keep playing it at index (step - s), which
+    skips the actions that would have run while the request was in flight.
+
+    Only the background worker touches the PolicyClient (its ZMQ socket isn't
+    thread-safe). Only this thread touches the robot (one serial bus).
+    """
+    executor = ThreadPoolExecutor(max_workers=1)
+
+    def fetch(obs):
+        t0 = time.perf_counter()
+        actions = policy.get_action(obs)
+        return actions, time.perf_counter() - t0
+
+    period = 1.0 / cfg.fps
+
+    # First chunk: nothing to play yet, so wait for it.
+    chunk, latency = executor.submit(fetch, get_observation(robot, cfg)).result()
+    chunk_start = 0
+    latency_ema = latency
+    logging.info(f"First inference round trip: {latency * 1000:.0f} ms, chunk length {len(chunk)}")
+
+    step = 0
+    pending: Future | None = None
+    pending_start = 0
+    stalled_steps = 0
+    n_requests = 0
+    rate = RateKeeper(cfg.fps)
+
+    while True:
+        # (1) Switch to a newly arrived chunk.
+        if pending is not None and pending.done():
+            new_chunk, latency = pending.result()  # re-raises server/network errors
+            pending = None
+            n_requests += 1
+            latency_ema = 0.7 * latency_ema + 0.3 * latency
+            skipped = step - pending_start
+            if skipped >= len(new_chunk):
+                logging.warning(
+                    f"Chunk arrived too late to use ({latency * 1000:.0f} ms, "
+                    f"{skipped} steps); requesting another"
+                )
+            else:
+                chunk, chunk_start = new_chunk, pending_start
+            if n_requests % 30 == 0:
+                logging.info(
+                    f"Inference round trip: last {latency * 1000:.0f} ms, "
+                    f"avg {latency_ema * 1000:.0f} ms; stalled steps so far: {stalled_steps}"
+                )
+
+        idx = step - chunk_start
+
+        # (2) Request the next chunk early enough that it arrives around the
+        # time we've played cfg.action_horizon actions of the current one.
+        latency_steps = math.ceil(latency_ema / period) + 1
+        if pending is None and idx >= cfg.action_horizon - latency_steps:
+            pending = executor.submit(fetch, get_observation(robot, cfg))
+            pending_start = step
+
+        # (3) Play the action for this step, or hold position if we've run out.
+        if idx < len(chunk):
+            send(robot, chunk[idx], cfg, f"step {step} chunk[{idx}]")
+        else:
+            if stalled_steps == 0 or idx == len(chunk):
+                logging.warning(
+                    "Ran out of actions before the next chunk arrived; holding position. "
+                    f"Avg round trip is {latency_ema * 1000:.0f} ms but a chunk only lasts "
+                    f"{len(chunk) * period * 1000:.0f} ms."
+                )
+            stalled_steps += 1
+
+        step += 1
+        rate.wait()
+
+
+# =============================================================================
+# Main
 # =============================================================================
 
 
@@ -195,7 +380,7 @@ def eval(cfg: EvalConfig):
     # 2. Initialize Policy Wrapper + Client
     # -------------------------------------------------------------------------
     policy_client = PolicyClient(host=cfg.policy_host, port=cfg.policy_port)
-    policy = So100Adapter(policy_client)
+    policy = So100Adapter(policy_client, jpeg_quality=cfg.jpeg_quality)
 
     log_say(
         f'Policy ready with instruction: "{cfg.lang_instruction}"',
@@ -206,39 +391,10 @@ def eval(cfg: EvalConfig):
     # -------------------------------------------------------------------------
     # 3. Main real-time control loop
     # -------------------------------------------------------------------------
-    while True:
-        obs = robot.get_observation()
-        obs["lang"] = cfg.lang_instruction  # insert language
-
-        # obs = {
-        #     "front": np.zeros((480, 640, 3), dtype=np.uint8),
-        #     "wrist": np.zeros((480, 640, 3), dtype=np.uint8),
-        #     "shoulder_pan.pos": 0.0,
-        #     "shoulder_lift.pos": 0.0,
-        #     "elbow_flex.pos": 0.0,
-        #     "wrist_flex.pos": 0.0,
-        #     "wrist_roll.pos": 0.0,
-        #     "gripper.pos": 0.0,
-        #     "lang": cfg.lang_instruction,
-        # }
-
-        actions = policy.get_action(obs)
-
-        for i, action_dict in enumerate(actions[: cfg.action_horizon]):
-            tic = time.time()
-            print(f"action[{i}]: {action_dict}")
-            # action_dict = {
-            #     "shoulder_pan.pos":    5.038022994995117,
-            #     "shoulder_lift.pos":  17.09104347229004,
-            #     "elbow_flex.pos":    -18.519847869873047,
-            #     "wrist_flex.pos":     86.86847686767578,
-            #     "wrist_roll.pos":      1.0669738054275513,
-            #     "gripper.pos":        36.83877944946289,
-            # }
-            robot.send_action(action_dict)
-            toc = time.time()
-            if toc - tic < 1.0 / 30:
-                time.sleep(1.0 / 30 - (toc - tic))
+    if cfg.async_inference:
+        run_async(robot, policy, cfg)
+    else:
+        run_sync(robot, policy, cfg)
 
 
 if __name__ == "__main__":
